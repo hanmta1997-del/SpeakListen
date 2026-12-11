@@ -1971,14 +1971,87 @@
       return { overall: ov, cefr: toCefr(ov), fluency: fb, lexical: lb, grammar: gb, clarity: pb, wpm, words: n, uniq: uniq.size, markers: mks, adv: adv.slice(0, 10), issues, sugs };
     }
 
+    let discoveredModelsCache = { key: "", models: [] };
+
+    function rankGeminiModel(name) {
+      const low = name.toLowerCase();
+      let score = 0;
+      // Extract numeric version e.g. 2.5, 3.0, 2.0
+      const vm = low.match(/gemini-(\d+(?:\.\d+)?)/);
+      if (vm) score += parseFloat(vm[1]) * 100;
+      if (low.includes("flash-lite")) score += 45;
+      else if (low.includes("flash")) score += 60;
+      else if (low.includes("pro")) score += 20;
+      // Prefer stable aliases over preview/exp/dated snapshots
+      if (low.includes("exp") || low.includes("preview") || /-\d{2}-\d{2}|-\d{3}$/.test(low)) score -= 18;
+      if (low.includes("latest")) score += 5;
+      return score;
+    }
+
+    function populateApiModelSelect(modelsList) {
+      const sel = $("apiModelSel");
+      if (!sel) return;
+      const prev = cfg.gemini_model || sel.value || "auto";
+      const list = Array.isArray(modelsList) && modelsList.length
+        ? modelsList
+        : ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+      sel.innerHTML = `<option value="auto">🤖 Tự động chọn model khả dụng (Khuyên dùng)</option>` +
+        list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      sel.value = (prev === "auto" || list.includes(prev)) ? prev : "auto";
+    }
+
+    async function fetchAvailableGeminiModels(key, force = false) {
+      const cleanKey = String(key || "").trim();
+      if (!cleanKey) return { ok: false, error: "Chưa nhập Gemini API Key.", models: [] };
+      if (!force && discoveredModelsCache.key === cleanKey && discoveredModelsCache.models.length) {
+        return { ok: true, models: discoveredModelsCache.models };
+      }
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}&pageSize=100`;
+      try {
+        const resp = await fetch(url);
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const msg = j?.error?.message || `HTTP ${resp.status}`;
+          return { ok: false, error: msg, status: resp.status, models: [] };
+        }
+        const raw = Array.isArray(j.models) ? j.models : [];
+        const excluded = /(embedding|imagen|veo|tts|audio|lyria|robotics|computer-use|deep-research|aqa|bison|gecko|learnlm|image-generation|vision)/i;
+        const usable = raw
+          .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+          .map(m => String(m.name || "").replace(/^models\//, ""))
+          .filter(n => /^gemini/i.test(n) && !excluded.test(n));
+        usable.sort((a, b) => rankGeminiModel(b) - rankGeminiModel(a));
+        const uniq = Array.from(new Set(usable));
+        discoveredModelsCache = { key: cleanKey, models: uniq };
+        populateApiModelSelect(uniq);
+        return { ok: true, models: uniq };
+      } catch (err) {
+        return { ok: false, error: err.message || "Lỗi mạng khi lấy danh sách model.", models: [] };
+      }
+    }
+
     async function callGemini(prompt, keyOverride = null) {
       const key = String(keyOverride !== null ? keyOverride : cfg.gemini_api_key || "").trim();
       if (!key) return { ok: false, error: "Chưa nhập Gemini API Key." };
-      const models = cfg.gemini_model && cfg.gemini_model !== "auto"
-        ? [cfg.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash"]
-        : ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"];
-      const uniqueModels = Array.from(new Set(models));
-      let lastErr = "Không thể kết nối Gemini API.";
+
+      // Luôn tự dò danh sách model đang hoạt động thực tế trên API Key (tránh lỗi 404 model cũ)
+      let liveModels = [];
+      const disc = await fetchAvailableGeminiModels(key, false);
+      if (disc.ok && disc.models.length) {
+        liveModels = disc.models;
+      } else if (disc.status === 400 || disc.status === 401 || disc.status === 403) {
+        return { ok: false, error: `API Key không hợp lệ hoặc chưa được cấp quyền (${disc.error}).` };
+      }
+
+      const fallbackModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+      const candidatePool = liveModels.length ? liveModels : fallbackModels;
+      const chosen = cfg.gemini_model && cfg.gemini_model !== "auto"
+        ? [cfg.gemini_model, ...candidatePool]
+        : candidatePool;
+      const uniqueModels = Array.from(new Set(chosen)).slice(0, 6);
+
+      const errors = [];
+      let quotaHit = null;
 
       for (const m of uniqueModels) {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(key)}`;
@@ -1990,10 +2063,15 @@
           });
           const j = await resp.json().catch(() => ({}));
           if (!resp.ok) {
-            lastErr = j?.error?.message || `HTTP ${resp.status}`;
+            const msg = j?.error?.message || `HTTP ${resp.status}`;
+            errors.push(`${m}: ${msg}`);
             if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-              // Invalid key -> stop retrying other models
-              if (/api.?key|permission|invalid/i.test(lastErr)) return { ok: false, error: lastErr };
+              if (/api.?key|permission|invalid|expired/i.test(msg)) {
+                return { ok: false, error: `API Key không hợp lệ (${msg}).` };
+              }
+            }
+            if (resp.status === 429 || /quota|rate.?limit|resource.?exhausted/i.test(msg)) {
+              quotaHit = `Key đã chạm giới hạn miễn phí (429) trên ${m}. Hãy đợi 1 phút hoặc kiểm tra hạn mức tại aistudio.google.com.`;
             }
             continue;
           }
@@ -2001,10 +2079,11 @@
           const text = parts.filter(p => p.text && !p.thought).map(p => p.text).join("\n").trim();
           if (text) return { ok: true, text, model: m };
         } catch (err) {
-          lastErr = err.message || "Lỗi mạng";
+          errors.push(`${m}: ${err.message || "Lỗi mạng"}`);
         }
       }
-      return { ok: false, error: lastErr };
+      if (quotaHit) return { ok: false, error: quotaHit };
+      return { ok: false, error: errors[0] || "Không thể kết nối Gemini API." };
     }
 
     function localReply(q) {
@@ -2068,7 +2147,12 @@
     function syncApiUI() {
       const has = !!cfg.gemini_api_key.trim();
       $("apiKeyInput").value = cfg.gemini_api_key;
-      $("apiModelSel").value = cfg.gemini_model || "auto";
+      const sel = $("apiModelSel");
+      if (cfg.gemini_model && Array.from(sel.options).some(o => o.value === cfg.gemini_model)) {
+        sel.value = cfg.gemini_model;
+      } else {
+        sel.value = "auto";
+      }
       $("apiStatusChip").textContent = has ? "✅ Đã cài API Key" : "Chưa cài Key";
       $("apiStatusChip").className = "badge " + (has ? "green" : "amber");
       $("btnApiBadgeFree").textContent = has ? "🤖 Gemini AI: Sẵn sàng" : "🔑 Cài API Key để chấm AI";
@@ -3129,7 +3213,16 @@ Hãy trả lời bằng tiếng Việt ngắn gọn, rõ ràng theo đúng 4 m�
         return;
       }
       $("apiTestMsg").style.color = "var(--accent-text)";
-      $("apiTestMsg").textContent = "⏳ Đang kiểm tra kết nối Gemini API...";
+      $("apiTestMsg").textContent = "⏳ Đang quét các model hỗ trợ trên API Key của bạn...";
+      const disc = await fetchAvailableGeminiModels(key, true);
+      if (!disc.ok && (disc.status === 400 || disc.status === 401 || disc.status === 403)) {
+        $("apiTestMsg").style.color = "var(--red)";
+        $("apiTestMsg").textContent = `❌ API Key không hợp lệ hoặc chưa cấp quyền: ${disc.error}`;
+        return;
+      }
+      $("apiTestMsg").textContent = disc.models.length
+        ? `⏳ Tìm thấy ${disc.models.length} model khả dụng. Đang kiểm tra kết nối...`
+        : "⏳ Đang kiểm tra kết nối Gemini API...";
       const res = await callGemini("Reply with exactly one word: OK", key);
       if (res.ok) {
         $("apiTestMsg").style.color = "var(--green)";
@@ -3142,7 +3235,10 @@ Hãy trả lời bằng tiếng Việt ngắn gọn, rõ ràng theo đúng 4 m�
     };
 
     $("btnClearKey").onclick = () => {
-      cfg.gemini_api_key = ""; saveCfg(); syncApiUI();
+      cfg.gemini_api_key = "";
+      discoveredModelsCache = { key: "", models: [] };
+      populateApiModelSelect([]);
+      saveCfg(); syncApiUI();
       $("apiTestMsg").textContent = "Đã xóa API Key.";
     };
 
